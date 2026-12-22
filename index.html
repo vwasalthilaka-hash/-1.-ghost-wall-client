@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ghost Wall — E2EE</title>
+  <style>
+    :root { --bg:#0b0f14; --panel:#121821; --line:#222c3a; --txt:#e6edf3; --muted:#8b949e; --acc:#22c55e; --warn:#ef4444; }
+    * { box-sizing:border-box; font-family:system-ui,-apple-system,sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--txt); display:flex; flex-direction:column; height:100vh; }
+    header { padding:12px 14px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; background:var(--panel); }
+    .badge { font-size:12px; color:var(--acc); border:1px solid #1f5133; padding:3px 8px; border-radius:999px; }
+    .auth { padding:12px; display:grid; gap:8px; border-bottom:1px solid var(--line); background:#0e141c; }
+    input, button { background:var(--panel); color:var(--txt); border:1px solid var(--line); border-radius:10px; padding:10px 12px; font-size:14px; }
+    button { cursor:pointer; font-weight:600; }
+    .btn-acc { background:#14532d; border-color:#22c55e; }
+    .btn-warn { background:#450a0a; border-color:var(--warn); color:#fecaca; }
+    #log { flex:1; overflow:auto; padding:12px; display:flex; flex-direction:column; gap:8px; }
+    .msg { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px 12px; max-width:88%; word-break:break-word; }
+    .meta { font-size:11px; color:var(--muted); margin-bottom:4px; }
+    .composer { padding:10px; border-top:1px solid var(--line); display:flex; gap:8px; background:var(--panel); }
+    .composer input { flex:1; }
+    .row { display:flex; gap:8px; }
+    .row > * { flex:1; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>Ghost Wall</strong> <span style="color:var(--muted);font-size:12px;">Zero-Card E2EE</span></div>
+    <span id="status" class="badge">LOCKED</span>
+  </header>
+
+  <section class="auth">
+    <div class="row">
+      <input id="room" placeholder="Room ID (e.g. kandy-4)" />
+      <input id="pin" type="password" placeholder="Secret PIN (shared)" />
+    </div>
+    <div class="row">
+      <input id="relay" placeholder="Optional WSS/HTTPS relay URL (leave blank for local test)" />
+      <button id="unlock" class="btn-acc">Unlock Key</button>
+      <button id="wipe" class="btn-warn">Wipe</button>
+    </div>
+  </section>
+
+  <main id="log"></main>
+
+  <form id="form" class="composer">
+    <input id="text" placeholder="Type message (encrypted before leaving device)..." autocomplete="off" />
+    <button type="submit" class="btn-acc">Send</button>
+  </form>
+
+  <script>
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    let aesKey = null, ws = null;
+
+    const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+    const ub64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+
+    async function deriveKey(room, pin) {
+      const base = await crypto.subtle.importKey('raw', enc.encode(pin), 'PBKDF2', false, ['deriveKey']);
+      return crypto.subtle.deriveKey(
+        { name:'PBKDF2', salt:enc.encode('ghost-wall::' + room), iterations:150000, hash:'SHA-256' },
+        base,
+        { name:'AES-GCM', length:256 },
+        false,
+        ['encrypt','decrypt']
+      );
+    }
+
+    async function encryptMsg(plain) {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({ name:'AES-GCM', iv }, aesKey, enc.encode(plain));
+      return { iv: b64(iv), ct: b64(ct) };
+    }
+
+    async function decryptMsg(pkg) {
+      const pt = await crypto.subtle.decrypt({ name:'AES-GCM', iv: ub64(pkg.iv) }, aesKey, ub64(pkg.ct));
+      return dec.decode(pt);
+    }
+
+    function addBubble(title, body) {
+      const d = document.createElement('div');
+      d.className = 'msg';
+      d.innerHTML = `<div class="meta">${title}</div><div></div>`;
+      d.lastElementChild.textContent = body;
+      document.getElementById('log').appendChild(d);
+      d.scrollTop = d.scrollHeight;
+    }
+
+    document.getElementById('unlock').onclick = async () => {
+      const room = document.getElementById('room').value.trim();
+      const pin = document.getElementById('pin').value;
+      const relay = document.getElementById('relay').value.trim();
+      if (!room || pin.length < 4) return alert('Room ID & PIN (4+ chars) required');
+      aesKey = await deriveKey(room, pin);
+      document.getElementById('status').textContent = 'E2EE READY';
+
+      if (relay) {
+        ws = new WebSocket(relay);
+        ws.onopen = () => ws.send(JSON.stringify({ type:'join', room }));
+        ws.onmessage = async (ev) => {
+          try {
+            const data = JSON.parse(ev.data);
+            if (data.type === 'msg' && data.pkg) {
+              const plain = await decryptMsg(data.pkg);
+              addBubble('PEER (AES-GCM)', plain);
+            }
+          } catch { addBubble('SYSTEM', 'Decrypt failed (wrong PIN or tampered payload)'); }
+        };
+      } else {
+        addBubble('LOCAL TEST', 'No relay set. Messages still encrypt/decrypt locally with AES-GCM.');
+      }
+    };
+
+    document.getElementById('form').onsubmit = async (e) => {
+      e.preventDefault();
+      if (!aesKey) return alert('Unlock Key first');
+      const input = document.getElementById('text');
+      const plain = input.value.trim();
+      if (!plain) return;
+      input.value = '';
+
+      const pkg = await encryptMsg(plain);
+      addBubble('YOU (cipher preview: ' + pkg.ct.slice(0,12) + '…)', plain);
+
+      if (ws && ws.readyState === 1) {
+        const room = document.getElementById('room').value.trim();
+        ws.send(JSON.stringify({ type:'msg', room, pkg }));
+      }
+    };
+
+    document.getElementById('wipe').onclick = () => {
+      aesKey = null;
+      if (ws) { ws.close(); ws = null; }
+      document.getElementById('log').innerHTML = '';
+      document.getElementById('pin').value = '';
+      document.getElementById('status').textContent = 'WIPED';
+    };
+  </script>
+</body>
+</html>
